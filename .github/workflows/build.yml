@@ -1,0 +1,138 @@
+name: build-installers
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:        { required: true,  type: string }
+      source_url:    { required: true,  type: string }
+      package_id:    { required: true,  type: string }
+      display_name:  { required: true,  type: string }
+      icon_url:      { required: false, type: string, default: "" }
+      splash_color:  { required: false, type: string, default: "#0F172A" }
+      orientation:   { required: false, type: string, default: "any" }
+      formats:       { required: true,  type: string }
+      version_name:  { required: false, type: string, default: "1.0.0" }
+      version_code:  { required: false, type: string, default: "1" }
+      callback_url:  { required: true,  type: string }
+
+jobs:
+  android:
+    if: contains(inputs.formats, 'apk') || contains(inputs.formats, 'aab')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Restore keystore
+        env: { KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }} }
+        run: echo "$KEYSTORE_B64" | base64 -d > $RUNNER_TEMP/upload.keystore
+      - name: Bubblewrap build
+        env:
+          STORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PW:   ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          npm i -g @bubblewrap/cli@1.22.0
+          mkdir twa && cd twa
+          cat > twa-manifest.json <<JSON
+          {
+            "packageId": "${{ inputs.package_id }}",
+            "host": "$(echo '${{ inputs.source_url }}' | awk -F[/:] '{print $4}')",
+            "name": "${{ inputs.display_name }}",
+            "launcherName": "${{ inputs.display_name }}",
+            "display": "standalone",
+            "orientation": "${{ inputs.orientation }}",
+            "themeColor": "${{ inputs.splash_color }}",
+            "backgroundColor": "${{ inputs.splash_color }}",
+            "startUrl": "${{ inputs.source_url }}",
+            "iconUrl": "${{ inputs.icon_url }}",
+            "appVersionName": "${{ inputs.version_name }}",
+            "appVersionCode": ${{ inputs.version_code }},
+            "signingKey": { "path": "'$RUNNER_TEMP'/upload.keystore", "alias": "'$KEY_ALIAS'" },
+            "shortcuts": [],
+            "generatorApp": "puvio-builder",
+            "webManifestUrl": "${{ inputs.source_url }}"
+          }
+          JSON
+          yes | bubblewrap init --manifest=twa-manifest.json || true
+          bubblewrap build --skipPwaValidation \
+            --signingKeyPath="$RUNNER_TEMP/upload.keystore" \
+            --signingKeyAlias="$KEY_ALIAS"
+      - name: Upload artifacts
+        env:
+          SECRET: ${{ secrets.BUILDER_CALLBACK_SECRET }}
+        run: |
+          set -e
+          for f in twa/app-release-signed.apk twa/app-release-bundle.aab; do
+            [ -f "$f" ] || continue
+            ext="${f##*.}"
+            sig=$(printf '%s' "${{ inputs.job_id }}:$ext" | openssl dgst -sha256 -hmac "$SECRET" -binary | xxd -p -c 256)
+            curl -fsS -X POST "${{ inputs.callback_url }}" \
+              -H "x-job-id: ${{ inputs.job_id }}" \
+              -H "x-format: $ext" \
+              -H "x-signature: $sig" \
+              --data-binary "@$f"
+          done
+
+  desktop:
+    if: contains(inputs.formats, 'exe') || contains(inputs.formats, 'dmg')
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, fmt: exe }
+          - { os: macos-latest,   fmt: dmg }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Scaffold electron app
+        shell: bash
+        run: |
+          mkdir app && cd app
+          cat > package.json <<JSON
+          { "name": "puvio-app", "version": "${{ inputs.version_name }}", "main": "main.js",
+            "scripts": { "dist": "electron-builder --publish never" },
+            "devDependencies": { "electron": "30.0.0", "electron-builder": "24.13.3" },
+            "build": { "appId": "${{ inputs.package_id }}", "productName": "${{ inputs.display_name }}",
+              "files": ["main.js","package.json"],
+              "win": { "target": "nsis" }, "mac": { "target": "dmg" } } }
+          JSON
+          cat > main.js <<JS
+          const { app, BrowserWindow } = require('electron');
+          app.whenReady().then(() => {
+            const win = new BrowserWindow({ width: 1280, height: 800, backgroundColor: '${{ inputs.splash_color }}' });
+            win.loadURL('${{ inputs.source_url }}');
+          });
+          app.on('window-all-closed', () => app.quit());
+          JS
+          npm install --silent
+          npx electron-builder --publish never
+      - name: Upload artifact
+        shell: bash
+        env:
+          SECRET: ${{ secrets.BUILDER_CALLBACK_SECRET }}
+        run: |
+          set -e
+          if [ "${{ matrix.fmt }}" = "exe" ]; then f=$(ls app/dist/*.exe | head -n1); else f=$(ls app/dist/*.dmg | head -n1); fi
+          sig=$(printf '%s' "${{ inputs.job_id }}:${{ matrix.fmt }}" | openssl dgst -sha256 -hmac "$SECRET" -binary | xxd -p -c 256)
+          curl -fsS -X POST "${{ inputs.callback_url }}" \
+            -H "x-job-id: ${{ inputs.job_id }}" \
+            -H "x-format: ${{ matrix.fmt }}" \
+            -H "x-signature: $sig" \
+            --data-binary "@$f"
+
+  notify-failure:
+    needs: [android, desktop]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SECRET: ${{ secrets.BUILDER_CALLBACK_SECRET }}
+        run: |
+          sig=$(printf '%s' "${{ inputs.job_id }}:failed" | openssl dgst -sha256 -hmac "$SECRET" -binary | xxd -p -c 256)
+          curl -fsS -X POST "${{ inputs.callback_url }}" \
+            -H "x-job-id: ${{ inputs.job_id }}" \
+            -H "x-format: failed" \
+            -H "x-signature: $sig" \
+            -d 'workflow failed'
